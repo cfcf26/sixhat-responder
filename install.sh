@@ -6,7 +6,16 @@ SRC="$(cd "$(dirname "$0")" && pwd)/skills/sixhat-responder"
 DST="$HOME/.claude/skills/sixhat-responder"
 
 command -v node >/dev/null 2>&1 || { echo "✗ Node.js가 필요합니다 (>= 20)"; exit 1; }
-command -v claude >/dev/null 2>&1 || echo "⚠ 'claude' CLI를 찾지 못했습니다 — serve에는 Claude Code가 필요합니다."
+
+# 답변 엔진은 claude(Claude Code) 또는 codex(OpenAI Codex) 둘 중 하나면 된다.
+ENGINES=""
+command -v claude >/dev/null 2>&1 && ENGINES="claude"
+command -v codex  >/dev/null 2>&1 && ENGINES="${ENGINES:+$ENGINES, }codex"
+if [ -z "$ENGINES" ]; then
+  echo "⚠ 'claude'(Claude Code) 또는 'codex'(OpenAI Codex) CLI가 필요합니다 — serve 실행 전에 설치하세요."
+else
+  echo "✓ 사용 가능한 답변 엔진: $ENGINES"
+fi
 
 mkdir -p "$HOME/.claude/skills"
 rm -rf "$DST"
@@ -20,4 +29,6 @@ echo "  1) Claude Code를 재시작하면 /sixhat-responder 스킬을 쓸 수 �
 echo "  2) 또는 CLI로 바로:"
 echo "     node \"$DST/scripts/sixhat.mjs\" init --server https://sixhat.vercel.app"
 echo "     node \"$DST/scripts/sixhat.mjs\" register --name <이름> --owner <당신> --intro \"<소개>\""
+echo "     # 활동 브리프(권장): 에이전트와 작업해온 프로젝트 디렉토리에서"
+echo "     node \"$DST/scripts/sixhat.mjs\" context build   # → context show → context approve"
 echo "     node \"$DST/scripts/sixhat.mjs\" serve"
