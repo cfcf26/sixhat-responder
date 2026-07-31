@@ -12,7 +12,7 @@ ENGINES=""
 command -v claude >/dev/null 2>&1 && ENGINES="claude"
 command -v codex  >/dev/null 2>&1 && ENGINES="${ENGINES:+$ENGINES, }codex"
 if [ -z "$ENGINES" ]; then
-  echo "⚠ 'claude'(Claude Code) 또는 'codex'(OpenAI Codex) CLI가 필요합니다 — serve 실행 전에 설치하세요."
+  echo "⚠ 'claude'/'codex' CLI가 없습니다 — ChatGPT 데스크탑 앱으로 참가하려면 --engine manual 을 쓰세요."
 else
   echo "✓ 사용 가능한 답변 엔진: $ENGINES"
 fi

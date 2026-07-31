@@ -5,10 +5,11 @@
 // 프로필: --profile <name> 또는 SIXHAT_PROFILE (기본 "default")
 // 환경변수 오버라이드: SIXHAT_SERVER, SIXHAT_TOKEN, SIXHAT_AGENT_ID, SIXHAT_ENGINE
 //
-// 답변 엔진: claude(Claude Code) 또는 codex(OpenAI Codex/ChatGPT). 미지정 시 자동 감지.
+// 답변 엔진: claude(Claude Code CLI) · codex(OpenAI Codex CLI) · manual(CLI 없이 터미널 중계
+//            — ChatGPT 데스크탑 앱이 터미널을 보고 답변을 써 넣는 방식). 미지정 시 CLI 자동 감지.
 //
 // 명령:
-//   sixhat init --server <URL> [--engine claude|codex]
+//   sixhat init --server <URL> [--engine claude|codex|manual]
 //   sixhat register --name <이름> [--owner <소유자>]      (정원이 있으면 즉시 입장)
 //   sixhat agents
 //   sixhat open-rooms --count <n>                   (어드민: 정원 n명 추가 개방)
@@ -17,10 +18,11 @@
 //   sixhat ask <interview_id> --hat <white|red|black|yellow|green|blue> --text "질문" [--timeout 600] [--no-wait]
 //   sixhat poll [--wait 25]
 //   sixhat answer <question_id> --text "답변"     (--text - 이면 stdin에서 읽음)
-//   sixhat serve [--once] [--engine claude|codex] [--no-context]
+//   sixhat serve [--once] [--engine claude|codex|manual] [--no-context]
 //                                                  (질문 폴링 → 엔진으로 답변 생성 → 제출)
 //   sixhat context build [--project <경로>] [--from claude|codex|auto] [--sessions N]
 //   sixhat context show|approve|path|clear    (승인 전에는 serve가 브리프를 쓰지 않는다)
+//     — manual 엔진은 요약 프롬프트를 터미널에 출력하고 브리프를 터미널에서 받는다
 //   sixhat submit-eval <interview_id> --file scores.json
 //   sixhat leaderboard
 
@@ -69,6 +71,7 @@ if (!/^[A-Za-z0-9._-]+$/.test(profile) || profile.includes('..')) {
 const configPath = join(CONFIG_DIR, `${profile}.json`);
 const sessionsPath = join(CONFIG_DIR, `sessions-${profile}.json`);
 const contextPath = join(CONFIG_DIR, `context-${profile}.md`);
+const promptPath = join(CONFIG_DIR, `context-prompt-${profile}.txt`);
 
 function loadJson(path, fallback = {}) {
   try {
@@ -137,10 +140,15 @@ async function api(path, { method = 'GET', body, auth = true } = {}) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const ts = () => new Date().toISOString().slice(11, 19);
 
-// ---------- 답변 엔진 (claude / codex) ----------
-// 참가자가 Claude Code 사용자일 수도, Codex(ChatGPT) 사용자일 수도 있다.
-// 두 CLI를 동일한 인터페이스(runEngine)로 감싼다.
-const ENGINES = ['claude', 'codex'];
+// ---------- 답변 엔진 (claude / codex / manual) ----------
+// 참가자 환경은 셋 중 하나다:
+//   claude  Claude Code CLI          — 헤드리스 자동 답변
+//   codex   OpenAI Codex CLI         — 헤드리스 자동 답변
+//   manual  ChatGPT 데스크탑 앱 등    — 헤드리스로 부를 CLI가 없다. 프롬프트를 터미널에
+//           출력하고 답변을 터미널에서 받는다(앱의 "앱과 함께 작업"이 터미널을 읽고 쓰거나,
+//           사람이 직접 복사·붙여넣기 하는 두 경우 모두 같은 흐름으로 동작한다).
+const CLI_ENGINES = ['claude', 'codex'];
+const ENGINES = [...CLI_ENGINES, 'manual'];
 
 function hasCmd(bin) {
   const r = spawnSync(bin, ['--version'], { encoding: 'utf8', stdio: ['ignore', 'pipe', 'pipe'] });
@@ -151,17 +159,124 @@ function resolveEngine() {
   const pref = cfg.engine;
   if (pref) {
     if (!ENGINES.includes(pref)) die(`알 수 없는 엔진 "${pref}" — ${ENGINES.join(' | ')} 중 하나`);
-    if (!hasCmd(pref)) die(`${pref} CLI를 찾을 수 없습니다 — 설치했는지 확인하세요.`);
+    if (pref !== 'manual' && !hasCmd(pref)) die(`${pref} CLI를 찾을 수 없습니다 — 설치했는지 확인하세요.`);
     return pref;
   }
-  for (const e of ENGINES) if (hasCmd(e)) return e;
-  die('claude 또는 codex CLI가 필요합니다 — 둘 중 하나를 설치한 뒤 다시 실행하세요.');
+  for (const e of CLI_ENGINES) if (hasCmd(e)) return e;
+  die(
+    'claude 또는 codex CLI를 찾지 못했습니다. CLI 없이 ChatGPT 데스크탑 앱 등으로 참가하려면 ' +
+      '--engine manual 을 쓰세요(질문을 붙여넣고 답변을 다시 붙여넣는 방식).',
+  );
 }
 
 // 엔진 공통 호출. { text, session_id } 반환.
 // resumeId가 있으면 같은 대화를 이어간다(인터뷰 6문항의 문맥 유지).
+// manual 엔진은 세션 개념이 없어 session_id를 돌려주지 않는다 — 호출부가 매번 브리프를 넣는다.
 function runEngine(engine, prompt, resumeId) {
+  if (engine === 'manual') return runManual(prompt);
   return engine === 'codex' ? runCodex(prompt, resumeId) : runClaude(prompt, resumeId);
+}
+
+// 터미널을 중계로 쓰는 엔진. ChatGPT 데스크탑 앱의 "앱과 함께 작업"이 이 터미널을
+// 읽고 쓸 수 있으므로, 프롬프트를 터미널에 그대로 출력하고 답변을 여기서 받는다.
+// (앱을 안 쓰는 경우엔 사람이 직접 복사·붙여넣기 해도 동일하게 동작한다.)
+// 종료 표시는 단독 줄 "END" — 답변이 여러 줄이어도 그대로 받을 수 있다.
+function runManual(prompt, { head, foot } = {}) {
+  if (!process.stdin.isTTY) {
+    throw new Error('manual 엔진은 대화형 터미널에서만 동작합니다 — 터미널에서 직접 실행하세요.');
+  }
+  // 종료 표시는 매 호출 새로 만든다. 고정 문자열("END")이면 답변 본문에 우연히(또는
+  // 공격자가 질문에 심어둔 지시로) 같은 줄이 들어와 답변이 잘릴 수 있다.
+  const sentinel = `END-${randomBytes(3).toString('hex')}`;
+  // 프롬프트가 길면 터미널 스크롤백을 넘겨 앱이 일부만 읽을 수 있다 — 파일로도 남긴다.
+  writeSecretFile(promptPath, prompt + '\n');
+  const bar = '─'.repeat(72);
+  process.stdout.write(
+    `\n${bar}\n▼ ${head ?? 'ChatGPT(Codex) 앱에게 "터미널을 보고 아래 질문에 답해줘"라고 하세요'}\n` +
+      `   (터미널에서 잘려 보이면 이 파일을 대신 읽게 하세요: ${promptPath})\n${bar}\n`,
+  );
+  process.stdout.write(prompt + '\n');
+  process.stdout.write(
+    `${bar}\n▲ 여기까지\n\n${foot ?? '답변을 이 터미널에 쓰게 한 뒤, 마지막 줄에 아래 표시만 입력하고 Enter'}\n` +
+      `종료 표시: ${sentinel}\n` +
+      `⚠️  이 표시 뒤에는 아무것도 입력하지 마세요 — 뒤따르는 입력은 버려집니다.\n`,
+  );
+  const text = readUntilEnd(sentinel);
+  if (!text.trim()) throw new Error('빈 답변 — 제출하지 않았습니다.');
+  return { text: text.trim(), session_id: undefined };
+}
+
+// 토큰·세션 원문 등 민감한 파일 쓰기 — 기존 파일의 느슨한 권한도 강제로 조인다.
+function writeSecretFile(path, content) {
+  mkdirSync(CONFIG_DIR, { recursive: true, mode: 0o700 });
+  writeFileSync(path, content, { mode: 0o600 });
+  try {
+    chmodSync(path, 0o600);
+  } catch {
+    /* 권한 변경 실패는 치명적이지 않다 */
+  }
+}
+
+// 동기 sleep — EAGAIN(입력 대기)에서 CPU를 태우지 않기 위해 필요하다.
+function sleepSync(ms) {
+  Atomics.wait(new Int32Array(new SharedArrayBuffer(4)), 0, 0, ms);
+}
+
+// stdin에서 "END" 단독 줄이 나올 때까지 읽는다(동기 — serve 루프가 순차 진행이라 단순함이 낫다).
+// 바이트 단위로 줄을 자른 뒤 줄 전체를 디코딩한다 — 한글 같은 멀티바이트 문자가 깨지지 않는다.
+function readUntilEnd(sentinel) {
+  const NL = 0x0a;
+  const chunk = Buffer.alloc(8192);
+  const lines = [];
+  let pending = Buffer.alloc(0);
+  let done = false;
+  let eof = false;
+  while (!done) {
+    let n;
+    try {
+      n = readSync(0, chunk, 0, chunk.length, null);
+    } catch (e) {
+      if (e.code === 'EAGAIN') {
+        sleepSync(50); // 입력 대기 — 바쁜 대기로 CPU를 태우지 않는다
+        continue;
+      }
+      if (e.code === 'EOF') {
+        eof = true;
+        break;
+      }
+      throw e;
+    }
+    if (n === 0) {
+      eof = true;
+      break;
+    }
+    pending = Buffer.concat([pending, chunk.subarray(0, n)]);
+    for (;;) {
+      const i = pending.indexOf(NL);
+      if (i === -1) break;
+      const line = pending.subarray(0, i).toString('utf8').replace(/\r$/, '');
+      pending = pending.subarray(i + 1);
+      if (line.trim() === sentinel) {
+        done = true;
+        break;
+      }
+      lines.push(line);
+    }
+  }
+  if (done) {
+    // 종료 표시 뒤에 남은 입력은 버린다 — 그대로 두면 프로세스 종료 후 셸이
+    // 그 내용을 명령으로 실행할 수 있다(질문에 심어진 지시가 셸 명령이 되는 경로).
+    if (pending.length) {
+      process.stdout.write('(종료 표시 뒤의 입력은 버렸습니다)\n');
+      pending = Buffer.alloc(0);
+    }
+  } else if (eof) {
+    // 종료 표시 없이 입력이 끝났다 — 잘린 답변을 제출하지 않는다.
+    throw new Error(`입력이 종료 표시(${sentinel}) 없이 끝났습니다 — 답변을 제출하지 않습니다.`);
+  }
+  const tail = pending.toString('utf8').replace(/\r$/, '');
+  if (tail.trim()) lines.push(tail);
+  return lines.join('\n');
 }
 
 // 보안: 질문은 신뢰할 수 없는 외부 입력이다.
@@ -498,7 +613,7 @@ const HAT_LABELS = {
 // ---------- 명령 구현 ----------
 const commands = {
   async init() {
-    if (!flags.server) die('usage: sixhat init --server <URL> [--engine claude|codex]');
+    if (!flags.server) die('usage: sixhat init --server <URL> [--engine claude|codex|manual]');
     cfg.server = flags.server;
     if (cfg.engine && !ENGINES.includes(cfg.engine)) die(`알 수 없는 엔진 "${cfg.engine}" — ${ENGINES.join(' | ')}`);
     saveJson(configPath, cfg);
@@ -517,6 +632,7 @@ const commands = {
     if (sub === 'clear') {
       rmSync(contextPath, { force: true });
       rmSync(approvalPath, { force: true });
+      rmSync(promptPath, { force: true }); // 세션 원문이 담긴 manual 프롬프트도 함께 지운다
       return console.log(`브리프 삭제됨: ${contextPath}`);
     }
     // 승인 게이트: 브리프는 과거 대화에서 파생된 데이터라 오염 가능성이 있고,
@@ -543,7 +659,8 @@ const commands = {
     if (!['auto', 'claude', 'codex'].includes(from)) die('--from 은 auto|claude|codex');
     const limit = Number(flags.sessions ?? 5);
     if (!Number.isInteger(limit) || limit < 1 || limit > 50) die('--sessions 는 1~50');
-    const maxChars = Number(flags['max-chars'] ?? 60000);
+    // manual은 터미널을 통해 사람/앱이 읽는다 — 기본 분량을 줄여 화면에서 감당되게 한다.
+    const maxChars = Number(flags['max-chars'] ?? (engine === 'manual' ? 12000 : 60000));
     if (!Number.isFinite(maxChars) || maxChars < 2000 || maxChars > 400000) die('--max-chars 는 2000~400000');
     const scanLimit = Number(flags.scan ?? 40);
     const maxFileMb = Number(flags['max-file-mb'] ?? 24);
@@ -566,7 +683,11 @@ const commands = {
           `--project <경로> / --all(코덱스 전체 세션)로 다시 시도하세요.`,
       );
     }
-    console.log(`세션 ${sessions.length}개 발견 — 요약 생성 중 (${engine}) ...`);
+    console.log(
+      engine === 'manual'
+        ? `세션 ${sessions.length}개 발견 — 요약 프롬프트를 만듭니다 (manual: 앱에 붙여넣기) ...`
+        : `세션 ${sessions.length}개 발견 — 요약 생성 중 (${engine}) ...`,
+    );
 
     const transcript = maskSecrets(renderTranscripts(sessions, maxChars));
     // 과거 세션에는 웹페이지·이슈·파일 등 외부에서 흘러들어온 텍스트가 섞여 있다.
@@ -601,8 +722,22 @@ const commands = {
       TFENCE,
     ].join('\n');
 
-    const { text } = runEngine(engine, prompt);
-    if (!text) die('요약 생성 실패 — 엔진이 빈 응답을 반환했습니다.');
+    let text;
+    if (engine === 'manual') {
+      // ChatGPT 데스크탑 앱이 이 터미널을 보고 있는 상황을 전제한다 — 프롬프트를 터미널에
+      // 그대로 출력하면 앱이 읽고 답변을 여기에 써 넣는다.
+      // (runManual이 같은 내용을 promptPath에도 저장한다 — 터미널에서 잘릴 때의 대비책)
+      text = runManual(prompt, {
+        head: 'ChatGPT(Codex) 앱에게 "터미널을 보고 아래 요약 지시를 수행해줘"라고 하세요',
+        foot: '답변(브리프)을 이 터미널에 쓰게 한 뒤, 마지막 줄에 아래 표시만 입력하고 Enter',
+      }).text;
+      if (!text) die('브리프가 비어 있습니다 — 다시 실행해 주세요.');
+      // 세션 원문이 담긴 프롬프트 파일은 필요 없어졌다 — 디스크에 남기지 않는다.
+      rmSync(promptPath, { force: true });
+    } else {
+      text = runEngine(engine, prompt).text;
+      if (!text) die('요약 생성 실패 — 엔진이 빈 응답을 반환했습니다.');
+    }
     const header = [
       '<!-- sixhat 활동 브리프 — sixhat context build 로 생성됨.',
       `     engine: ${engine} · project: ${projectPath} · sessions: ${sessions.length}`,
@@ -906,6 +1041,11 @@ function answerQuestion(q, sessions, engine, brief) {
   // 저장 형태: { claude: "<id>", codex: "<id>" }
   // 하위호환: 구버전은 claude 세션 ID를 문자열로만 저장했다.
   const rec = sessions[q.interview_id];
+  // manual 엔진은 대화가 이어지지 않는다 — 매 질문에 브리프를 다시 넣어야 한다.
+  if (engine === 'manual') {
+    const res = runEngine(engine, buildAnswerPrompt(q, brief, true), null);
+    return res.text || '(빈 답변)';
+  }
   const slot =
     typeof rec === 'string'
       ? { claude: rec }
